@@ -1,0 +1,212 @@
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+# ── Konstanter ──────────────────────────────────────────
+rho = 1.2
+cp = 1005
+dt_h = 5 / 60  # 5-minutters intervaller i timer
+T_SETPUNKT = 18  # °C – setpunkt for tilluft
+
+# ── Hjelpefunksjon for å lese tall med komma som desimal ─
+def les_tall(serie):
+    return pd.to_numeric(serie.astype(str).str.replace(",", "."), errors="coerce")
+
+# ── Last inn data ────────────────────────────────────────
+df_agg = pd.read_csv("/home/jovyan/Bachelor/aggregat.csv", sep=",", encoding="latin-1")
+df_ute = pd.read_csv("/home/jovyan/Bachelor/Februar/utetemperaturer.csv", sep=",", encoding="latin-1", low_memory=False)
+
+n = min(len(df_agg), len(df_ute), 8065)
+df_agg = df_agg.iloc[:n].copy()
+df_ute = df_ute.iloc[:n].copy()
+
+# ── Tid ─────────────────────────────────────────────────
+tid = pd.to_datetime(df_agg.iloc[:, 0], errors="coerce")
+
+# ── Relevante kolonner – aggregat 17 ────────────────────
+RF430 = les_tall(df_agg.iloc[:, 19])       # tilluft m³/h
+RT430 = les_tall(df_agg.iloc[:, 27])       # tillufttemperatur
+T_ute = les_tall(df_ute["Temp opp mot master"])  # utetemperatur
+
+RF530 = les_tall(df_agg.iloc[:, 21])       # avtrekk m³/h
+RT530 = les_tall(df_agg.iloc[:, 29])       # avtrekkstemperatur før gjenvinning
+RT540 = les_tall(df_agg.iloc[:, 30])       # avtrekkstemperatur etter gjenvinning
+
+# ── Verifiser at data leses riktig ───────────────────────
+print("=== Datakvalitet ===")
+print(f"RF430 gyldige verdier: {RF430.notna().sum()} / {len(RF430)}")
+print(f"RT430 gyldige verdier: {RT430.notna().sum()} / {len(RT430)}")
+print(f"T_ute gyldige verdier: {T_ute.notna().sum()} / {len(T_ute)}")
+print(f"RF530 gyldige verdier: {RF530.notna().sum()} / {len(RF530)}")
+print(f"RT530 gyldige verdier: {RT530.notna().sum()} / {len(RT530)}")
+print(f"RT540 gyldige verdier: {RT540.notna().sum()} / {len(RT540)}")
+
+# ── Definer "hvile"-scenarioet ───────────────────────────
+hvile_mask = (RF430 >= 0) & (RF430 <= 7000)
+
+print(f"\nAntall tidssteg i hvile-scenario: {hvile_mask.sum()} av {len(hvile_mask)}")
+print(f"({hvile_mask.sum() * dt_h:.1f} timer totalt)")
+
+# ── Gjennomsnittlig differanse original i hvileperioden ──
+diff_orig = (RF430 - RF530).loc[hvile_mask]
+
+print(f"\nDifferanse tilluft - avtrekk i hvileperioden (original):")
+print(f"  Snitt: {diff_orig.mean():.1f} m³/h")
+print(f"  Min:   {diff_orig.min():.1f} m³/h")
+print(f"  Maks:  {diff_orig.max():.1f} m³/h")
+
+# ── Nytt scenario: sett luftmengde til 4816 i hvileperioden ─
+RF430_ny = RF430.copy()
+RF530_ny = RF530.copy()
+
+differanse = RF430 - RF530
+
+RF430_ny.loc[hvile_mask] = 4816
+RF530_ny.loc[hvile_mask] = 4816 - differanse.loc[hvile_mask]
+RF530_ny = RF530_ny.clip(lower=0)
+
+# ── Gjennomsnittlig differanse nytt scenario i hvileperioden ─
+diff_ny = (RF430_ny - RF530_ny).loc[hvile_mask]
+
+print(f"\nDifferanse tilluft - avtrekk i hvileperioden (nytt scenario):")
+print(f"  Snitt: {diff_ny.mean():.1f} m³/h")
+print(f"  Min:   {diff_ny.min():.1f} m³/h")
+print(f"  Maks:  {diff_ny.max():.1f} m³/h")
+
+print(f"\nOriginal tilluft i hvile (snitt):  {RF430.loc[hvile_mask].mean():.0f} m³/h")
+print(f"Ny tilluft i hvile:                4816 m³/h")
+print(f"Original avtrekk i hvile (snitt):  {RF530.loc[hvile_mask].mean():.0f} m³/h")
+print(f"Ny avtrekk i hvile (snitt):        {RF530_ny.loc[hvile_mask].mean():.0f} m³/h")
+
+# ── Temperaturforskjeller ────────────────────────────────
+dT_tilluft = RT430 - T_ute    # positiv = oppvarming
+dT_avtrekk = RT530 - RT540    # varme gjenvunnet fra avtrekk
+
+# ── Maske: kun beregn varmeenergi når T_ute < setpunkt ──
+# Når T_ute >= 18 °C går luften videre ubehandlet – ingen termisk energi her
+varme_mask = T_ute < T_SETPUNKT
+
+print(f"\nTidssteg der T_ute < {T_SETPUNKT}°C (varmeberegning aktiv): {varme_mask.sum()} av {len(varme_mask)}")
+print(f"Tidssteg der T_ute >= {T_SETPUNKT}°C (ingen termisk energi): {(~varme_mask).sum()}")
+
+# ── Beregning original tilluft ───────────────────────────
+q_t_orig    = RF430 / 3600
+P_t_orig_kW = q_t_orig * rho * cp * dT_tilluft / 1000
+P_t_orig_kW = P_t_orig_kW.where(varme_mask, other=0.0)
+
+E_t_orig_kWh   = P_t_orig_kW * dt_h
+E_t_orig_varme = E_t_orig_kWh.clip(lower=0)
+E_t_orig_total = E_t_orig_varme.sum()
+
+# ── Beregning nytt scenario tilluft ─────────────────────
+q_t_ny    = RF430_ny / 3600
+P_t_ny_kW = q_t_ny * rho * cp * dT_tilluft / 1000
+P_t_ny_kW = P_t_ny_kW.where(varme_mask, other=0.0)
+
+E_t_ny_kWh   = P_t_ny_kW * dt_h
+E_t_ny_varme = E_t_ny_kWh.clip(lower=0)
+E_t_ny_total = E_t_ny_varme.sum()
+
+# ── Beregning original avtrekk ───────────────────────────
+q_a_orig    = RF530 / 3600
+P_a_orig_kW = q_a_orig * rho * cp * dT_avtrekk / 1000
+P_a_orig_kW = P_a_orig_kW.where(varme_mask, other=0.0)
+
+E_a_orig_kWh = P_a_orig_kW * dt_h
+E_a_orig_pos = E_a_orig_kWh.abs()
+
+# ── Beregning nytt scenario avtrekk ─────────────────────
+q_a_ny    = RF530_ny / 3600
+P_a_ny_kW = q_a_ny * rho * cp * dT_avtrekk / 1000
+P_a_ny_kW = P_a_ny_kW.where(varme_mask, other=0.0)
+
+E_a_ny_kWh = P_a_ny_kW * dt_h
+E_a_ny_pos = E_a_ny_kWh.abs()
+
+# ── Resultater ───────────────────────────────────────────
+print("\n=== TILLUFT (kun varme, T_ute < 18°C) ===")
+print(f"Original varmeenergi:   {E_t_orig_total:.1f} kWh")
+print(f"Ny varmeenergi:         {E_t_ny_total:.1f} kWh")
+print(f"Besparelse:             {E_t_orig_total - E_t_ny_total:.1f} kWh")
+if E_t_orig_total != 0:
+    print(f"Relativ besparelse:     {(1 - E_t_ny_total/E_t_orig_total)*100:.2f} %")
+
+print("\n=== AVTREKK (gjenvunnet energi) ===")
+print(f"Original |energi|:      {E_a_orig_pos.sum():.1f} kWh")
+print(f"Ny |energi|:            {E_a_ny_pos.sum():.1f} kWh")
+print(f"Besparelse:             {E_a_orig_pos.sum() - E_a_ny_pos.sum():.1f} kWh")
+if E_a_orig_pos.sum() != 0:
+    print(f"Relativ besparelse:     {(1 - E_a_ny_pos.sum()/E_a_orig_pos.sum())*100:.2f} %")
+
+print("\n=== TOTALT ===")
+total_orig = E_t_orig_total + E_a_orig_pos.sum()
+total_ny   = E_t_ny_total   + E_a_ny_pos.sum()
+print(f"Original total:         {total_orig:.1f} kWh")
+print(f"Ny total:               {total_ny:.1f} kWh")
+print(f"Total besparelse:       {total_orig - total_ny:.1f} kWh")
+if total_orig != 0:
+    print(f"Relativ besparelse:     {(1 - total_ny/total_orig)*100:.2f} %")
+
+print("\n=== DIFFERANSE TILLUFT - AVTREKK (hvileperioden) ===")
+print(f"Original snitt:         {diff_orig.mean():.1f} m³/h")
+print(f"Nytt scenario snitt:    {diff_ny.mean():.1f} m³/h")
+print(f"Original min:           {diff_orig.min():.1f} m³/h")
+print(f"Original maks:          {diff_orig.max():.1f} m³/h")
+
+# ── Maks og gjennomsnittlig effekt ───────────────────────
+print("\n=== EFFEKT ===")
+print(f"Original maks varmeeffekt:      {P_t_orig_kW.clip(lower=0).max():.1f} kW")
+print(f"Ny maks varmeeffekt:            {P_t_ny_kW.clip(lower=0).max():.1f} kW")
+print(f"Original gj.snitt varmeeffekt:  {P_t_orig_kW.clip(lower=0).mean():.1f} kW")
+print(f"Ny gj.snitt varmeeffekt:        {P_t_ny_kW.clip(lower=0).mean():.1f} kW")
+
+
+
+#DIAGRAMMER#
+
+
+plt.rcParams.update({
+    "font.size": 11,
+    "axes.titlesize": 15,
+    "axes.labelsize": 12,
+    "xtick.labelsize": 10,
+    "ytick.labelsize": 10,
+})
+
+def plott_luftmengde(tid, luftmengde, kanalnavn, filnavn):
+    fig, ax = plt.subplots(figsize=(15, 5.2))
+
+    ax.plot(tid, luftmengde, linewidth=1.5)
+
+    # Hvilesone
+    ax.axhspan(0, 7000, alpha=0.07)
+
+    # Akser og tittel
+    ax.set_title(f"Luftmengde gjennom februar – {kanalnavn}", pad=12)
+    ax.set_ylabel("Luftmengde [m³/h]")
+    ax.set_xlabel("Dato")
+
+    # Datoformat
+    ax.xaxis.set_major_locator(mdates.DayLocator(interval=2))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
+    ax.xaxis.set_minor_locator(mdates.DayLocator(interval=1))
+    plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+
+    # Grid
+    ax.grid(True, which="major", alpha=0.22)
+    ax.grid(True, which="minor", axis="x", alpha=0.08)
+
+    # Utseende
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    ymax = luftmengde.max()
+    ax.set_ylim(0, ymax * 1.05)
+    ax.margins(x=0.01)
+
+    plt.tight_layout()
+    plt.show()
+
+
+plott_luftmengde(tid, RF430, "tilluftskanal (original)", "tilluft_original_pen.png")
+plott_luftmengde(tid, RF530, "avtrekkskanal (original)", "avtrekk_original_pen.png")
